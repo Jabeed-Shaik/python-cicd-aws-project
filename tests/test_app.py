@@ -53,3 +53,14 @@ def test_status(client):
     assert "version" in data
     assert "environment" in data
 	
+# Test 5: Application information
+def test_info(client):
+    response = client.get("/api/info")
+
+    assert response.status_code == 200
+
+    data = response.get_json()
+
+    assert data["application"] == "DevOps Deployment Monitor"
+    assert "version" in data
+    assert "environment" in data
