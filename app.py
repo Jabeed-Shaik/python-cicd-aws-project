@@ -50,6 +50,14 @@ def status():
         "status": "running"
     })
 
+# Endpoint 5: Application information
+@app.route("/api/info")
+def info():
+    return jsonify({
+        "application": "DevOps Deployment Monitor",
+        "version": APP_VERSION,
+        "environment": APP_ENV
+    })
 
 # Start the application
 if __name__ == "__main__":
