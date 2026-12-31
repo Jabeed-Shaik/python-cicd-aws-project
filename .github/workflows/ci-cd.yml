@@ -51,6 +51,24 @@ jobs:
           echo "Event: $GITHUB_EVENT_NAME"
           echo "Workflow: $GITHUB_WORKFLOW_REF"
 
+      - name: Inspect OIDC token claims
+        run: |
+          RESPONSE=$(curl -sS \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          JWT=$(echo "$RESPONSE" | jq -r '.value')
+
+          PAYLOAD=$(python -c '
+          import sys, json, base64
+          token = sys.stdin.read().strip()
+          part = token.split(".")[1]
+          part += "=" * (-len(part) % 4)
+          print(json.dumps(json.loads(base64.urlsafe_b64decode(part))))
+          ' <<< "$JWT")
+
+          echo "$PAYLOAD" | jq '{iss, aud, sub, repository, ref, workflow_ref}'
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
