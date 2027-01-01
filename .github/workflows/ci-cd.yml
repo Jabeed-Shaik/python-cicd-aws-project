@@ -89,13 +89,14 @@ jobs:
           docker push $REGISTRY/$REPOSITORY:$IMAGE_TAG
 
 
+
   deploy:
-    name: Deploy to AWS EC2
+    name: Blue-Green Deploy to AWS EC2
     needs: build-and-push
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy application to EC2
+      - name: Deploy application using Blue-Green strategy
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
@@ -105,7 +106,7 @@ jobs:
           IMAGE_TAG: ${{ github.sha }}
 
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -120,91 +121,135 @@ jobs:
 
           ssh ubuntu@"$EC2_HOST" \
             "AWS_REGION='$AWS_REGION' IMAGE_URI='$IMAGE_URI' IMAGE_TAG='$IMAGE_TAG' bash -s" <<'REMOTE'
-              set -euo pipefail
+          set -euo pipefail
 
-              CONTAINER="python-devops-app-deployed"
-              PREVIOUS="python-devops-app-previous"
+          NGINX_CONFIG="/etc/nginx/sites-available/python-cicd-aws-app"
 
-              rollback() {
-                echo "Deployment failed. Starting rollback..."
+          BLUE_CONTAINER="python-devops-app-blue"
+          GREEN_CONTAINER="python-devops-app-green"
 
-                docker rm -f "$CONTAINER" 2>/dev/null || true
+          BLUE_PORT=8002
+          GREEN_PORT=8003
 
-                if docker container inspect "$PREVIOUS" >/dev/null 2>&1; then
-                  docker rename "$PREVIOUS" "$CONTAINER"
-                  docker start "$CONTAINER"
+          echo "Detecting currently active deployment..."
 
-                  echo "Checking restored application..."
+          ACTIVE_PORT=$(grep -oE 'server 127\.0\.0\.1:[0-9]+' "$NGINX_CONFIG" \
+            | head -1 | grep -oE '[0-9]+$')
 
-                  for i in $(seq 1 15); do
-                    if curl -fsS http://localhost:8002/health; then
-                      echo "Rollback successful!"
-                      return 0
-                    fi
-                    sleep 2
-                  done
+          if [ "$ACTIVE_PORT" = "$BLUE_PORT" ]; then
+            TARGET_PORT=$GREEN_PORT
+            TARGET_CONTAINER=$GREEN_CONTAINER
+            ACTIVE_CONTAINER=$BLUE_CONTAINER
+          elif [ "$ACTIVE_PORT" = "$GREEN_PORT" ]; then
+            TARGET_PORT=$BLUE_PORT
+            TARGET_CONTAINER=$BLUE_CONTAINER
+            ACTIVE_CONTAINER=$GREEN_CONTAINER
+          else
+            echo "ERROR: Unknown active Nginx port: $ACTIVE_PORT"
+            exit 1
+          fi
 
-                  echo "WARNING: Restored application did not pass health check."
-                  docker logs "$CONTAINER" || true
-                  return 1
-                fi
+          echo "Active: $ACTIVE_CONTAINER on port $ACTIVE_PORT"
+          echo "Target: $TARGET_CONTAINER on port $TARGET_PORT"
 
-                echo "No previous container available for rollback."
-                return 1
-              }
+          echo "Logging in to ECR..."
 
-              echo "Logging in to ECR..."
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin \
+              "$(echo "$IMAGE_URI" | cut -d '/' -f 1)"
 
-              aws ecr get-login-password --region "$AWS_REGION" \
-                | docker login --username AWS --password-stdin \
-                  "$(echo "$IMAGE_URI" | cut -d '/' -f 1)"
+          echo "Pulling image: $IMAGE_TAG"
+          docker pull "$IMAGE_URI:$IMAGE_TAG"
 
-              echo "Pulling new image..."
-              docker pull "$IMAGE_URI:$IMAGE_TAG"
+          echo "Replacing inactive container..."
 
-              echo "Preparing previous deployment..."
+          docker rm -f "$TARGET_CONTAINER" 2>/dev/null || true
 
-              docker rm -f "$PREVIOUS" 2>/dev/null || true
+          echo "Starting new container..."
 
-              if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
-                docker rename "$CONTAINER" "$PREVIOUS"
-                docker stop "$PREVIOUS"
-              fi
+          docker run -d \
+            --name "$TARGET_CONTAINER" \
+            --restart unless-stopped \
+            -p "$TARGET_PORT:8000" \
+            -e APP_ENV=production \
+            -e APP_VERSION="$IMAGE_TAG" \
+            "$IMAGE_URI:$IMAGE_TAG"
 
-              echo "Starting new application..."
+          echo "Checking new container health..."
 
-              if ! docker run -d \
-                --name "$CONTAINER" \
-                --restart unless-stopped \
-                -p 8002:8000 \
-                -e APP_ENV=production \
-                -e APP_VERSION="$IMAGE_TAG" \
-                "$IMAGE_URI:$IMAGE_TAG"; then
+          HEALTHY=false
 
-                echo "New container failed to start."
-                rollback || true
-                exit 1
-              fi
+          for i in $(seq 1 15); do
+            if curl -fsS "http://127.0.0.1:$TARGET_PORT/health"; then
+              HEALTHY=true
+              break
+            fi
 
-              echo "Checking application health..."
+            echo "Health check attempt $i failed."
+            sleep 2
+          done
 
-              for i in $(seq 1 15); do
-                if curl -fsS http://localhost:8002/health; then
-                  echo "New deployment is healthy!"
-                  echo "Removing previous deployment..."
-                  docker rm -f "$PREVIOUS" 2>/dev/null || true
-                  echo "Deployment successful!"
-                  exit 0
-                fi
+          if [ "$HEALTHY" != "true" ]; then
+            echo "ERROR: New container failed health checks."
+            docker logs "$TARGET_CONTAINER" || true
+            docker rm -f "$TARGET_CONTAINER" || true
+            exit 1
+          fi
 
-                echo "Health check attempt $i failed."
-                sleep 2
-              done
+          echo "New container is healthy."
 
-              echo "New application failed health checks."
-              docker logs "$CONTAINER" || true
+          echo "Backing up Nginx configuration..."
+          BACKUP="/tmp/python-cicd-nginx-backup-$$"
+          sudo cp "$NGINX_CONFIG" "$BACKUP"
 
-              rollback
-              exit 1
+          echo "Switching Nginx to port $TARGET_PORT..."
+
+          sudo sed -i -E \
+            "s#(server 127\.0\.0\.1:)[0-9]+;#\1${TARGET_PORT};#" \
+            "$NGINX_CONFIG"
+
+          if ! sudo nginx -t; then
+            echo "Nginx configuration invalid. Restoring previous configuration."
+            sudo cp "$BACKUP" "$NGINX_CONFIG"
+            sudo nginx -t
+            sudo systemctl reload nginx
+            docker rm -f "$TARGET_CONTAINER" || true
+            exit 1
+          fi
+
+          sudo systemctl reload nginx
+
+          echo "Verifying deployment through Nginx..."
+
+          DEPLOYED=false
+
+          for i in $(seq 1 10); do
+            RESPONSE=$(curl -fsS http://127.0.0.1/api/info || true)
+
+            if echo "$RESPONSE" | grep -Fq "$IMAGE_TAG"; then
+              DEPLOYED=true
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$DEPLOYED" != "true" ]; then
+            echo "ERROR: Verification through Nginx failed."
+            echo "Restoring previous Nginx configuration."
+
+            sudo cp "$BACKUP" "$NGINX_CONFIG"
+            sudo nginx -t
+            sudo systemctl reload nginx
+
+            docker rm -f "$TARGET_CONTAINER" || true
+            exit 1
+          fi
+
+          echo "Blue-Green deployment successful!"
+          echo "Previous container remains available: $ACTIVE_CONTAINER"
+          echo "New active container: $TARGET_CONTAINER"
+          echo "Active port: $TARGET_PORT"
+          echo "Version: $IMAGE_TAG"
+
           REMOTE
-
